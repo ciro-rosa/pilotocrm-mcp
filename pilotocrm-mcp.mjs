@@ -12,7 +12,7 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 
 const PORTA = Number(process.env.PILOTOCRM_PORTA) || 47811;
-const VERSAO = "1.0.0";
+const VERSAO = "1.1.0";
 const PASTA = path.join(os.homedir(), ".pilotocrm");
 
 // código de pareamento: criado na primeira vez e guardado, para não precisar parear de novo
@@ -73,6 +73,22 @@ const FERRAMENTAS = [
     name: "criar_lembrete",
     description: "Cria um lembrete ou tarefa na extensão, opcionalmente ligado a um contato. Ele aparece no WhatsApp Web na hora marcada.",
     inputSchema: { type: "object", properties: { texto: { type: "string" }, quando: { type: "string", description: "ISO 8601 com fuso. Sem isto, fica sem hora." }, numero: { type: "string" }, nome: { type: "string" } }, required: ["texto"] },
+  },
+  {
+    name: "exportar_conversas",
+    description:
+      "Baixa para o computador o histórico de conversas (grupos ou pessoas) cujo nome contém a busca: um conversa.txt por conversa e, se pedir, os anexos dos tipos escolhidos. Grava direto no disco, numa pasta por conversa; você recebe só o resumo (onde ficou, quantas mensagens e arquivos). Não marca nada como lido. Pode demorar em grupos grandes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        busca: { type: "string", description: "Parte do nome da conversa ou do grupo (sem diferenciar acento nem maiúscula). Todas as conversas que casarem são baixadas, até 20." },
+        tipos: { type: "array", items: { type: "string", enum: ["documento", "imagem", "video", "audio", "figurinha"] }, description: "Anexos a baixar. Sem isto, só o texto." },
+        desde: { type: "string", description: "Só mensagens desta data em diante (ISO 8601). Sem isto, o histórico inteiro." },
+        pasta: { type: "string", description: "Pasta onde salvar. Padrão: Downloads/PilotoCRM na pasta do usuário." },
+        max_mb: { type: "number", description: "Pula anexos maiores que isto (padrão 25, máximo 40)." },
+      },
+      required: ["busca"],
+    },
   },
 ];
 
@@ -139,12 +155,54 @@ function pedir(ferramenta, args) {
   return new Promise((ok, falha) => {
     const id = crypto.randomUUID();
     // envio para muitos espera o usuário confirmar na tela: prazo maior
-    const prazo = ferramenta === "enviar" ? 180000 : 30000;
+    // ler o histórico inteiro de um grupo grande ou baixar um vídeo também demora
+    const prazo = { enviar: 180000, exportar_lista: 600000, exportar_midia: 150000 }[ferramenta] ?? 30000;
     const timer = setTimeout(() => (esperando.delete(id), falha(new Error("A aba do WhatsApp Web não respondeu a tempo."))), prazo);
     esperando.set(id, { ok, falha, timer });
     fila.push({ id, ferramenta, args });
     entregar();
   });
+}
+
+// ---- exportar conversas: a aba manda o texto e cada anexo; aqui grava no disco e devolve só o resumo à IA ----
+// Os nomes vêm do WhatsApp (de qualquer pessoa): sem caminho, sem caractere proibido no Windows.
+const nomeSeguro = (s) => {
+  const n = String(s ?? "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "").trim().slice(0, 120) || "sem nome";
+  return /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n) ? "_" + n : n;
+};
+const livre = (dir, nome) => {
+  const ext = path.extname(nome);
+  let alvo = path.join(dir, nome);
+  for (let i = 2; fs.existsSync(alvo); i++) alvo = path.join(dir, `${path.basename(nome, ext)} (${i})${ext}`);
+  return alvo;
+};
+async function exportarConversas(a) {
+  const pasta = path.resolve(a.pasta || path.join(os.homedir(), "Downloads", "PilotoCRM"));
+  const limite = Math.min(Number(a.max_mb) || 25, 40) * 1e6; // a mensagem entre a aba e o service worker tem teto
+  const { chats } = await pedir("exportar_lista", { busca: a.busca, tipos: a.tipos ?? [], desde: a.desde });
+  const conversas = [];
+  for (const c of chats) {
+    const dir = livre(pasta, nomeSeguro(c.nome)); // dois grupos com o mesmo nome não se sobrescrevem
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "conversa.txt"), c.texto, "utf8");
+    let salvos = 0;
+    const naoBaixados = [];
+    for (const m of c.midias) {
+      if (m.tamanho > limite) {
+        naoBaixados.push(`${m.nome} (${Math.round(m.tamanho / 1e6)} MB, acima do limite)`);
+        continue;
+      }
+      try {
+        const url = await pedir("exportar_midia", { id: m.id });
+        fs.writeFileSync(livre(dir, nomeSeguro(m.nome)), Buffer.from(String(url).slice(String(url).indexOf(",") + 1), "base64"));
+        salvos++;
+      } catch (e) {
+        naoBaixados.push(`${m.nome} (${e.message})`);
+      }
+    }
+    conversas.push({ conversa: c.nome, pasta: dir, mensagens: c.mensagens, anexosSalvos: salvos, naoBaixados });
+  }
+  return { pasta, conversas };
 }
 
 // ---- MCP por stdio (JSON-RPC 2.0, uma mensagem por linha) ----
@@ -159,7 +217,7 @@ async function tratar(m) {
   if (method === "tools/call") {
     if (!FERRAMENTAS.some((f) => f.name === params?.name)) return responder({ id, error: { code: -32602, message: "ferramenta desconhecida: " + params?.name } });
     try {
-      const r = await pedir(params.name, params.arguments ?? {});
+      const r = params.name === "exportar_conversas" ? await exportarConversas(params.arguments ?? {}) : await pedir(params.name, params.arguments ?? {});
       return responder({ id, result: { content: [{ type: "text", text: JSON.stringify(r, null, 2) }] } });
     } catch (e) {
       return responder({ id, result: { content: [{ type: "text", text: e.message }], isError: true } });

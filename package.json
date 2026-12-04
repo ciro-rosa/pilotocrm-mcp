@@ -1,6 +1,6 @@
 {
   "name": "pilotocrm-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Servidor MCP local do PilotoCRM: deixa o Claude ou o Codex usar a extensão PilotoCRM no WhatsApp Web.",
   "type": "module",
   "bin": { "pilotocrm-mcp": "pilotocrm-mcp.mjs" },
